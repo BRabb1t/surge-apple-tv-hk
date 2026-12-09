@@ -1,0 +1,15 @@
+#!name=Apple TV 直连优选
+#!desc=点播域名走 DIRECT。动态发现 CDN，按 Mac TV 实播速度选择节点，持续慢速时尝试直连备用地址。
+#!category=Apple TV
+#!version=1.0.0
+#!system=mac
+
+[Rule]
+DOMAIN-WILDCARD,vod-*.tv.apple.com,DIRECT,extended-matching
+
+[Host]
+vod-*.tv.apple.com = script:apple-tv-direct-dns
+
+[Script]
+apple-tv-direct-dns = type=dns,script-path=apple-tv-direct.js,engine=jsc,timeout=4
+apple-tv-direct-monitor = type=cron,cronexp="*/30 * * * * *",script-path=apple-tv-direct.js,engine=jsc,timeout=6
