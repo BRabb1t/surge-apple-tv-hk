@@ -8,7 +8,7 @@ function isPublicIPv4(address) {
   return octets.every(octet => octet <= 255) && a > 0 && a < 224 &&
     a !== 10 && a !== 127 && !(a === 100 && b >= 64 && b <= 127) &&
     !(a === 169 && b === 254) && !(a === 172 && b >= 16 && b <= 31) &&
-    !(a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)))) &&
+    !(a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99))) &&
     !(a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) &&
     !(a === 203 && b === 0 && c === 113);
 }
@@ -117,7 +117,45 @@ function playbackScores(requests, network) {
   return scores;
 }
 
-function select(answers, scores) {
+// Start all probes together, then allow a short window for an alternate route.
+// No playback URL, cookies, redirects or certificate validation overrides.
+function probeTLS(candidates, deadline) {
+  const remaining = deadline - Date.now();
+  if (candidates.length < 2 || remaining < 100) return Promise.resolve([]);
+  return new Promise(resolve => {
+    const replies = [];
+    let pending = candidates.length;
+    let finished = false;
+    function finish() {
+      if (finished) return;
+      finished = true;
+      resolve(replies);
+    }
+    setTimeout(finish, remaining);
+    for (const item of candidates) {
+      const start = Date.now();
+      try {
+        $httpClient.head({
+          url: "https://" + item.address + "/", policy: "DIRECT", timeout: 1,
+          "auto-cookie": false, "auto-redirect": false,
+        }, (error, response) => {
+          if (finished) return;
+          // An IP literal commonly receives a certificate for a DNS name.
+          // This proves a TLS response arrived, not that playback will succeed.
+          if ((!error && response?.status >= 100) || /NSOSStatusErrorDomain:\s*-67602\b/.test(String(error))) {
+            if (!replies.length) setTimeout(finish, 160);
+            replies.push({ item, ms: Date.now() - start });
+          }
+          if (!--pending) finish();
+        });
+      } catch (_) {
+        if (!--pending) finish();
+      }
+    }
+  });
+}
+
+async function select(answers, scores, deadline) {
   if (!answers.length) return {}; // Surge's standard DNS, still subject to the DIRECT rule.
   const score = item => scores.get(item.address);
   const fast = answers.filter(item => score(item)?.speed >= TARGET);
@@ -129,7 +167,20 @@ function select(answers, scores) {
   // a good one, but keep a second address when only one route is promising.
   const ranked = [...fast, ...fresh, ...slow];
   const count = Math.max(2, fast.length || fresh.length);
-  const pool = ranked.length ? ranked.slice(0, count) : answers;
+  let pool = ranked.length ? ranked.slice(0, count) : answers;
+  // Include more than one untried route when only one fast node is known.
+  const candidates = (fast.length === 1 && fresh.length ? [fast[0], ...fresh] : pool).slice(0, 5);
+  const replies = await probeTLS(candidates, deadline);
+  if (replies.length) {
+    const tier = item => !score(item) ? 1 : score(item).speed >= TARGET ? 0 : 2;
+    replies.sort((a, b) => tier(a.item) - tier(b.item) ||
+      (tier(a.item) === 2 ? score(b.item).speed - score(a.item).speed : 0) || a.ms - b.ms);
+    pool = replies.slice(0, 2).map(result => result.item);
+    if (pool.length === 1) {
+      const fallback = ranked.length ? ranked : answers;
+      pool.push(fallback.find(item => !candidates.includes(item)) || fallback.find(item => item !== pool[0]));
+    }
+  }
   return {
     addresses: pool.map(item => item.address),
     ttl: Math.min(ranked.length ? DNS_TTL : 3, ...pool.map(item => item.ttl)),
@@ -138,10 +189,14 @@ function select(answers, scores) {
 
 async function resolve(domain) {
   if (!VOD.test(domain)) return {};
-  const network = $network.v4 || {};
+  const deadline = Date.now() + 1250;
+  const network = { ...$network.v4 };
   const [answers, recent, active] = await Promise.all([discover(domain), history("recent"), history("active")]);
-  if (network.primaryAddress !== $network.v4?.primaryAddress) return {};
-  return select(answers, playbackScores([...recent, ...active], network));
+  const changed = () => network.primaryAddress !== $network.v4?.primaryAddress ||
+    network.primaryInterface !== $network.v4?.primaryInterface;
+  if (changed()) return {};
+  const result = await select(answers, playbackScores([...recent, ...active], network), deadline);
+  return changed() ? {} : result;
 }
 
 resolve($domain.toLowerCase().replace(/\.$/, "")).then($done, () => $done({}));

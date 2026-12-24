@@ -15,17 +15,35 @@ const hk = "17.253.85.1";
 const tw = "168.95.1.1";
 const defaults = { [hk]: [apple, second], [tw]: [taiwan], "": [local] };
 
-async function lookup({ domain = ap1, recent = [], active = [], replies = defaults, api = true } = {}) {
+async function lookup({ domain = ap1, recent = [], active = [], replies = defaults, api = true, probes = {}, onProbe } = {}) {
   const timers = [];
+  const started = performance.now();
   const queried = [];
+  const tested = [];
+  const network = { v4: { primaryAddress: localAddress, primaryInterface: "en0" } };
   const result = await new Promise((done, reject) => {
     vm.runInNewContext(script, {
       $domain: domain,
-      $network: { v4: { primaryAddress: localAddress, primaryInterface: "en0" } },
+      $network: network,
       $done: done,
-      Date: { now: () => now },
+      Date: { now: () => now + Math.floor(performance.now() - started) },
       setTimeout(fn, ms) { timers.push(setTimeout(fn, ms)); },
       $httpClient: {
+        head(options, callback) {
+          const { hostname } = new URL(options.url);
+          if (options.url !== "https://" + hostname + "/" || options.policy !== "DIRECT" ||
+              options["auto-redirect"] !== false || options["auto-cookie"] !== false ||
+              options.headers || options.insecure || options.body || options.timeout > 1) {
+            return reject(new Error("Unexpected TLS probe options"));
+          }
+          tested.push(hostname);
+          onProbe?.(network);
+          const probe = probes[hostname];
+          if (probe === "stuck") return;
+          if (probe === "throw") throw new Error("No HEAD support");
+          if (!probe) return callback("timeout");
+          timers.push(setTimeout(() => callback(probe.error, { status: probe.status }), probe.ms));
+        },
         get(options, callback) {
           const url = new URL(options.url);
           if (options.policy !== "DIRECT" || options["auto-redirect"] !== false ||
@@ -53,7 +71,7 @@ async function lookup({ domain = ap1, recent = [], active = [], replies = defaul
     });
   });
   timers.forEach(clearTimeout);
-  return { ...JSON.parse(JSON.stringify(result)), queried };
+  return { ...JSON.parse(JSON.stringify(result)), queried, tested };
 }
 
 function stream(remoteAddress, overrides = {}) {
@@ -129,5 +147,52 @@ test("return usable answers without waiting for a stuck DNS query or requiring p
 
 test("delegate to normal DNS if all upstream replies are empty, invalid or failed", async () => {
   const result = await lookup({ replies: { [hk]: "broken", [tw]: "error", "": ["127.0.0.1"] } });
-  assert.deepEqual(Object.keys(result), ["queried"]);
+  assert.deepEqual(Object.keys(result), ["queried", "tested"]);
+});
+
+const mismatch = "证书名称与输入不匹配 (NSOSStatusErrorDomain:-67602)";
+
+test("race DIRECT TLS responses, ignoring unrelated TLS errors and keeping a backup", async () => {
+  const result = await lookup({ probes: {
+    [apple]: { ms: 2, error: "NSOSStatusErrorDomain:-67818" },
+    [taiwan]: { ms: 25, status: 403 },
+    [second]: { ms: 5, error: mismatch },
+    [local]: { ms: 50, status: 200 },
+  }});
+  assert.deepEqual(result.tested, [apple, taiwan, local, second]);
+  assert.deepEqual(result.addresses, [second, taiwan]);
+});
+
+test("prefer a proven fast stream over a faster probe and skip known slow IPs", async () => {
+  const result = await lookup({
+    recent: [stream(apple), stream(second, { inMaxSpeed: 900000 })],
+    probes: { [apple]: { ms: 55, error: mismatch }, [local]: { ms: 7, status: 403 }, [taiwan]: { ms: 28, status: 403 } },
+  });
+  assert.deepEqual(result.tested, [apple, taiwan, local]);
+  assert.deepEqual(result.addresses, [apple, local]);
+});
+
+test("limit probes to five unique public candidates and fall back if none respond", async () => {
+  const ips = [apple, taiwan, local, second, "17.253.61.161", "17.253.71.201"];
+  const result = await lookup({ replies: { "": ["127.0.0.1", "198.18.1.1", apple, ...ips] }, probes: { [apple]: "throw" } });
+  assert.deepEqual(result.tested, ips.slice(0, 5));
+  assert.deepEqual(result.addresses, ips);
+  assert.deepEqual((await lookup({ replies: { "": [apple] } })).tested, []);
+});
+
+test("one response is enough to finish with a backup even when a callback never arrives", async () => {
+  const result = await lookup({ probes: { [apple]: "stuck", [local]: { ms: 3, error: mismatch } } });
+  assert.equal(result.addresses[0], local);
+  assert.equal(result.addresses.length, 2);
+});
+
+test("discard results after a change of network during probes", async () => {
+  const result = await lookup({ onProbe(network) { network.v4.primaryAddress = "192.168.2.5"; } });
+  assert.equal(result.addresses, undefined);
+});
+
+test("fall back to DNS within the total budget if every probe stalls", { timeout: 2200 }, async () => {
+  const result = await lookup({ replies: { [hk]: [apple, second] }, probes: { [apple]: "stuck", [second]: "stuck" } });
+  assert.deepEqual(result.addresses, [apple, second]);
+  assert.equal(result.ttl, 20);
 });
